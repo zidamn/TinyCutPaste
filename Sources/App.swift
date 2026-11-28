@@ -4,6 +4,25 @@ import Carbon
 import FinderSync
 import ServiceManagement
 
+/// Floating borderless popup panel for Clipboard History.
+/// Becomes key so arrow keys, 1–9 / ⌘1–⌘9, ⌫/⌘⌫, Return, and Esc work immediately.
+private final class HistoryPanel: NSPanel {
+    var keyEquivalentHandler: ((NSEvent) -> Bool)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if keyEquivalentHandler?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if keyEquivalentHandler?(event) == true { return }
+        super.keyDown(with: event)
+    }
+}
+
 /// Single-process personal menu-bar application.
 /// Owns Finder shortcuts (⌘X/⌘V), Finder right-click menu bridge, in-memory history, and UI.
 @main final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -14,17 +33,20 @@ import ServiceManagement
         status: { [unowned self] in self.coordinator.clipboard.menuStatus },
         receive: { [weak self] command in self?.coordinator.handle(command) }
     )
-    private lazy var hotKey = HistoryHotKey { [weak self] in self?.toggleHistoryWindow() }
+    private lazy var hotKey = HistoryHotKey { [weak self] in self?.toggleHistoryPanel() }
 
     private var statusItem: NSStatusItem?
     private var pauseMenuItem: NSMenuItem?
     private var clearMenuItem: NSMenuItem?
-    private var window: NSWindow?
-    private var tabs: NSTabViewController?
+    private var historyPanel: HistoryPanel?
     private var historyVC: HistoryViewController?
+    private var previousApp: NSRunningApplication?
+    private var clickOutsideMonitor: Any?
+    private var panelOpenedAt: TimeInterval = 0
+    private var setupWindow: NSWindow?
     private var setupStatusLabel: NSTextField?
     private var accessibilityObserver: NSObjectProtocol?
-    private var windowRefreshTimer: Timer?
+    private var setupRefreshTimer: Timer?
     private let permissionsQueue = DispatchQueue(label: "local.TinyCutPaste.finder-permission", qos: .userInitiated)
     private var requestingAutomation = false
 
@@ -43,7 +65,7 @@ import ServiceManagement
         _ = hotKey.start()
         history.onChange = { [weak self] in
             guard let self else { return }
-            if self.window?.isVisible == true {
+            if self.historyPanel?.isVisible == true {
                 self.historyVC?.reload()
             }
             self.updateStatusMenu()
@@ -56,7 +78,6 @@ import ServiceManagement
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            // System TCC updates can settle ~0.1s after the notification fires.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.syncKeyboardPermission()
             }
@@ -65,20 +86,25 @@ import ServiceManagement
         let launchedAtLogin = NSAppleEventManager.shared().currentAppleEvent?
             .paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         if !launchedAtLogin {
-            showWindow(tab: FinderPermissions.granted && FIFinderSyncController.isExtensionEnabled ? 0 : 1)
+            if FinderPermissions.granted && FIFinderSyncController.isExtensionEnabled {
+                showHistoryPanel()
+            } else {
+                showSetupWindow()
+            }
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showWindow(tab: 0)
+        showHistoryPanel()
         return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        windowRefreshTimer?.invalidate()
-        windowRefreshTimer = nil
+        removeClickOutsideMonitor()
+        setupRefreshTimer?.invalidate()
+        setupRefreshTimer = nil
         if let observer = accessibilityObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             accessibilityObserver = nil
@@ -90,6 +116,38 @@ import ServiceManagement
         history.stop()
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === historyPanel {
+            hideHistoryPanel()
+        } else if sender === setupWindow {
+            hideSetupWindow()
+        }
+        return false
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let panel = notification.object as? NSWindow, panel === historyPanel else { return }
+        guard panel.attachedSheet == nil else { return }
+        // Ignore transient resign events during the initial activation handoff.
+        guard ProcessInfo.processInfo.systemUptime - panelOpenedAt > 0.35 else { return }
+        hideHistoryPanel(restorePreviousApp: false)
+    }
+
+    private func installClickOutsideMonitor() {
+        removeClickOutsideMonitor()
+        clickOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self, let panel = self.historyPanel, panel.isVisible, panel.attachedSheet == nil else { return }
+            self.hideHistoryPanel(restorePreviousApp: false)
+        }
+    }
+
+    private func removeClickOutsideMonitor() {
+        if let monitor = clickOutsideMonitor {
+            NSEvent.removeMonitor(monitor)
+            clickOutsideMonitor = nil
+        }
+    }
+
     private func syncKeyboardPermission() {
         if !FinderPermissions.granted {
             keyboard.stop()
@@ -97,14 +155,12 @@ import ServiceManagement
         } else if !keyboard.running {
             _ = keyboard.start()
         }
-        if window?.isVisible == true {
+        if setupWindow?.isVisible == true {
             refreshSetupStatus()
         }
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        hideWindow()
-        return false
+        if historyPanel?.isVisible == true {
+            historyVC?.reload()
+        }
     }
 
     // MARK: - Menu Bar
@@ -114,7 +170,7 @@ import ServiceManagement
         item.button?.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: "TinyCutPaste")
         let menu = NSMenu()
 
-        let showHistory = NSMenuItem(title: "Show Clipboard History (\(HistoryHotKey.displayTitle))", action: #selector(openHistoryTab), keyEquivalent: "")
+        let showHistory = NSMenuItem(title: "Show Clipboard History (\(HistoryHotKey.displayTitle))", action: #selector(openHistoryAction), keyEquivalent: "")
         showHistory.target = self
         menu.addItem(showHistory)
 
@@ -130,7 +186,7 @@ import ServiceManagement
 
         menu.addItem(.separator())
 
-        let setup = NSMenuItem(title: "Setup & Permissions…", action: #selector(openSetupTab), keyEquivalent: ",")
+        let setup = NSMenuItem(title: "Setup & Permissions…", action: #selector(openSetupAction), keyEquivalent: ",")
         setup.target = self
         menu.addItem(setup)
 
@@ -152,82 +208,206 @@ import ServiceManagement
         clearMenuItem?.isEnabled = count > 0
     }
 
-    // MARK: - Window
+    // MARK: - Floating History Popup Panel
 
-    private func toggleHistoryWindow() {
-        if let window, window.isVisible, NSApp.isActive, tabs?.selectedTabViewItemIndex == 0 {
-            hideWindow()
+    private func toggleHistoryPanel() {
+        if let panel = historyPanel, panel.isVisible {
+            hideHistoryPanel()
         } else {
-            showWindow(tab: 0)
+            showHistoryPanel()
         }
     }
 
-    private func hideWindow() {
-        windowRefreshTimer?.invalidate()
-        windowRefreshTimer = nil
-        window?.orderOut(nil)
-        historyVC?.releaseViewCaches()
-        NSApp.hide(nil)
+    private func showHistoryPanel() {
+        if historyPanel == nil { buildHistoryPanel() }
+        guard let panel = historyPanel else { return }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousApp = front
+        }
+        panelOpenedAt = ProcessInfo.processInfo.systemUptime
+        positionPanelNearCursor(panel)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        historyVC?.prepareForDisplay()
+        installClickOutsideMonitor()
     }
 
-    private func showWindow(tab index: Int) {
-        if window == nil { buildWindow() }
-        tabs?.selectedTabViewItemIndex = index
-        if index == 0 { historyVC?.prepareForDisplay() }
+    private func hideHistoryPanel(restorePreviousApp: Bool = true, pasteAfterRestore: Bool = false) {
+        removeClickOutsideMonitor()
+        let targetApp = previousApp
+        historyPanel?.orderOut(nil)
+        historyVC?.releaseViewCaches()
+        guard restorePreviousApp else { return }
+        if setupWindow?.isVisible != true {
+            NSApp.hide(nil)
+        }
+        targetApp?.activate(options: [])
+        if pasteAfterRestore {
+            scheduleAutoPaste(target: targetApp, deadline: ProcessInfo.processInfo.systemUptime + 0.35)
+        }
+    }
+
+    private func scheduleAutoPaste(target: NSRunningApplication?, deadline: TimeInterval) {
+        let front = NSWorkspace.shared.frontmostApplication
+        let ready: Bool
+        if let target {
+            ready = front?.processIdentifier == target.processIdentifier
+        } else {
+            ready = front?.bundleIdentifier != Bundle.main.bundleIdentifier
+        }
+        if ready || ProcessInfo.processInfo.systemUptime >= deadline {
+            let pid = (front?.bundleIdentifier != Bundle.main.bundleIdentifier ? front?.processIdentifier : nil) ?? target?.processIdentifier
+            performAutoPaste(targetPID: pid, targetBundle: front?.bundleIdentifier ?? target?.bundleIdentifier ?? "unknown")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+            self?.scheduleAutoPaste(target: target, deadline: deadline)
+        }
+    }
+
+    private func performAutoPaste(targetPID: pid_t?, targetBundle: String) {
+        guard FinderPermissions.granted else { return }
+        if let pid = targetPID, Self.pressNativePasteMenuItem(pid: pid) { return }
+        guard CGPreflightPostEventAccess(),
+              let source = CGEventSource(stateID: .combinedSessionState),
+              let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false),
+              let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false) else {
+            return
+        }
+        source.setLocalEventsFilterDuringSuppressionState(
+            [.permitLocalMouseEvents, .permitSystemDefinedEvents],
+            state: .eventSuppressionStateSuppressionInterval
+        )
+        cmdDown.flags = .maskCommand
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        cmdUp.flags = []
+        cmdDown.post(tap: .cgAnnotatedSessionEventTap)
+        down.post(tap: .cgAnnotatedSessionEventTap)
+        up.post(tap: .cgAnnotatedSessionEventTap)
+        cmdUp.post(tap: .cgAnnotatedSessionEventTap)
+    }
+
+    /// Invokes the target application's native Edit -> Paste (⌘V) menu item via Accessibility.
+    private static func pressNativePasteMenuItem(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        guard let bar = FinderFocus.element(FinderFocus.attribute(app, kAXMenuBarAttribute)),
+              let menus = FinderFocus.attribute(bar, kAXChildrenAttribute) as? [AXUIElement] else {
+            return false
+        }
+        let editNames: Set<String> = ["Edit", "编辑", "編輯"]
+        let pasteNames: Set<String> = ["Paste", "粘贴", "貼上"]
+        let editMenus = menus.filter {
+            guard let t = FinderFocus.attribute($0, kAXTitleAttribute) as? String else { return false }
+            return editNames.contains(t)
+        }
+        let searchMenus = editMenus.isEmpty ? menus : editMenus
+        for header in searchMenus {
+            guard let submenus = FinderFocus.attribute(header, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            for submenu in submenus {
+                guard let items = FinderFocus.attribute(submenu, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+                for item in items {
+                    guard let title = FinderFocus.attribute(item, kAXTitleAttribute) as? String,
+                          pasteNames.contains(title),
+                          let cmdChar = FinderFocus.attribute(item, kAXMenuItemCmdCharAttribute) as? String,
+                          cmdChar.caseInsensitiveCompare("V") == .orderedSame else { continue }
+                    let modifiers = (FinderFocus.attribute(item, kAXMenuItemCmdModifiersAttribute) as? NSNumber)?.intValue ?? 0
+                    guard modifiers == 0 else { continue }
+                    guard FinderFocus.attribute(item, kAXEnabledAttribute) as? Bool == true else { return false }
+                    AXUIElementSetMessagingTimeout(item, 0.2)
+                    return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+                }
+            }
+        }
+        return false
+    }
+
+    private func buildHistoryPanel() {
+        let size = NSSize(width: 480, height: 420)
+        let panel = HistoryPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.minSize = NSSize(width: 400, height: 320)
+        panel.delegate = self
+
+        let vc = HistoryViewController(
+            history: history,
+            onRestore: { [weak self] in self?.hideHistoryPanel(restorePreviousApp: true, pasteAfterRestore: true) },
+            onDismiss: { [weak self] in self?.hideHistoryPanel(restorePreviousApp: true, pasteAfterRestore: false) }
+        )
+        panel.contentViewController = vc
+        panel.keyEquivalentHandler = { [weak vc] event in vc?.handleKeyEquivalent(event) ?? false }
+
+        self.historyVC = vc
+        self.historyPanel = panel
+    }
+
+    private func positionPanelNearCursor(_ panel: NSPanel) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
+        let bounds = (screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)).insetBy(dx: 12, dy: 12)
+        let size = panel.frame.size
+        let x = min(max(mouse.x - 24, bounds.minX), max(bounds.minX, bounds.maxX - size.width))
+        let y = min(max(mouse.y - size.height + 16, bounds.minY), max(bounds.minY, bounds.maxY - size.height))
+        panel.setFrameOrigin(NSPoint(x: x.rounded(), y: y.rounded()))
+    }
+
+    // MARK: - Standalone Setup Window
+
+    private func showSetupWindow() {
+        if setupWindow == nil { buildSetupWindow() }
         syncKeyboardPermission()
-        window?.center()
-        window?.makeKeyAndOrderFront(nil)
+        setupWindow?.center()
+        setupWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        if windowRefreshTimer == nil {
+        if setupRefreshTimer == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 self?.syncKeyboardPermission()
             }
             timer.tolerance = 0.5
-            windowRefreshTimer = timer
+            setupRefreshTimer = timer
         }
     }
 
-    private func buildWindow() {
+    private func hideSetupWindow() {
+        setupRefreshTimer?.invalidate()
+        setupRefreshTimer = nil
+        setupWindow?.orderOut(nil)
+    }
+
+    private func buildSetupWindow() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 380),
+            styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "TinyCutPaste"
+        window.title = "TinyCutPaste — Setup"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 640, height: 520)
         window.delegate = self
 
-        let tabs = NSTabViewController()
-        tabs.tabStyle = .segmentedControlOnTop
-
-        let historyVC = HistoryViewController(history: history, dismiss: { [weak self] in self?.hideWindow() })
-        self.historyVC = historyVC
-        let historyTab = NSTabViewItem(viewController: historyVC)
-        historyTab.label = "History"
-        tabs.addTabViewItem(historyTab)
-
-        let setupVC = NSViewController()
-        setupVC.view = buildSetupView()
-        let setupTab = NSTabViewItem(viewController: setupVC)
-        setupTab.label = "Setup"
-        tabs.addTabViewItem(setupTab)
-
-        self.tabs = tabs
-        window.contentViewController = tabs
-        self.window = window
-    }
-
-    private func buildSetupView() -> NSView {
         let container = NSView()
         let title = NSTextField(labelWithString: "Cut. Paste. Finder handles it.")
         title.font = .systemFont(ofSize: 20, weight: .semibold)
 
         let instructions = NSTextField(wrappingLabelWithString:
-            "• In Finder: press ⌘X to Cut and ⌘V to Paste (or right-click → Cut / Paste).\n" +
-            "• Anywhere: press \(HistoryHotKey.displayTitle) to open Clipboard History.\n" +
-            "• History stays in memory only and clears automatically when you quit TinyCutPaste."
+            "• Finder: press ⌘X to Cut and ⌘V to Paste (or right-click → Cut / Paste).\n" +
+            "• Anywhere: press \(HistoryHotKey.displayTitle) for Clipboard History (1–9 / ⌘1–⌘9 copy, ⌫ delete).\n" +
+            "• History stays in RAM only and clears when you quit TinyCutPaste."
         )
         instructions.font = .systemFont(ofSize: 13)
 
@@ -244,7 +424,7 @@ import ServiceManagement
         note.font = .systemFont(ofSize: 12)
         note.textColor = .secondaryLabelColor
 
-        let closeBtn = NSButton(title: "Hide Window", target: self, action: #selector(hideWindowAction))
+        let closeBtn = NSButton(title: "Close", target: self, action: #selector(closeSetupAction))
         let quitBtn = NSButton(title: "Quit TinyCutPaste", target: self, action: #selector(quitApp))
         let buttons = NSStackView(views: [closeBtn, quitBtn])
         buttons.spacing = 10
@@ -252,18 +432,19 @@ import ServiceManagement
         let stack = NSStackView(views: [title, instructions, status, extensionsButton, permissionsButton, loginCheckbox, note, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 14
+        stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 24),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 22),
         ])
         for row in [instructions, status, note] as [NSView] {
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        return container
+        window.contentView = container
+        self.setupWindow = window
     }
 
     private func refreshSetupStatus() {
@@ -278,11 +459,11 @@ import ServiceManagement
 
     // MARK: - Actions
 
-    @objc private func openHistoryTab() { showWindow(tab: 0) }
-    @objc private func openSetupTab() { showWindow(tab: 1) }
+    @objc private func openHistoryAction() { showHistoryPanel() }
+    @objc private func openSetupAction() { showSetupWindow() }
     @objc private func togglePauseFromMenu() { history.setPaused(!history.paused) }
     @objc private func clearHistoryFromMenu() { history.clear() }
-    @objc private func hideWindowAction() { hideWindow() }
+    @objc private func closeSetupAction() { hideSetupWindow() }
     @objc private func quitApp() { NSApp.terminate(nil) }
     @objc private func openExtensions() { FIFinderSyncController.showExtensionManagementInterface() }
 

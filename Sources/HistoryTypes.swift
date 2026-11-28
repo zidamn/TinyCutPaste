@@ -100,7 +100,6 @@ struct HistoryMetadata: Equatable {
     let kind: Kind
     let title: String
     let excerpt: String
-    let searchText: String
     let itemCount: Int
     let sourceApplication: String?
     let thumbnail: Data?
@@ -124,6 +123,6 @@ struct HistoryEntry: Equatable {
     let metadata: HistoryMetadata
 
     var byteCount: Int {
-        payload.byteCount + (metadata.thumbnail?.count ?? 0) + metadata.searchText.utf8.count
+        payload.byteCount + (metadata.thumbnail?.count ?? 0)
     }
 }

@@ -60,7 +60,7 @@ enum HistoryCodec {
             title = String(firstLine.prefix(80))
         }
         let metadata = HistoryMetadata(kind: kind, title: title, excerpt: String(combinedText.prefix(400)),
-            searchText: combinedText, itemCount: payload.items.count, sourceApplication: sourceApplication, thumbnail: preview)
+            itemCount: payload.items.count, sourceApplication: sourceApplication, thumbnail: preview)
         return PreparedHistoryEntry(payload: payload, metadata: metadata)
     }
 

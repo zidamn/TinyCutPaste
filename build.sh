@@ -4,7 +4,7 @@ set -euo pipefail
 SOURCE_ROOT="$(cd "$(dirname "$0")" && pwd)"
 DESTINATION="${1:-$SOURCE_ROOT/build/TinyCutPaste.app}"
 SIGNING_IDENTITY="${2:--}"
-BUILD_VERSION="${3:-2}"
+BUILD_VERSION="${3:-406}"
 
 WORK_DIR="$SOURCE_ROOT/build/work"
 MODULE_CACHE="$WORK_DIR/module-cache"
@@ -55,7 +55,7 @@ app, ext, work = map(Path, sys.argv[1:4])
 build = sys.argv[4]
 base = dict(
     CFBundleInfoDictionaryVersion='6.0',
-    CFBundleShortVersionString='4.0.0',
+    CFBundleShortVersionString='4.1.0',
     CFBundleVersion=build,
     LSMinimumSystemVersion='13.0',
 )

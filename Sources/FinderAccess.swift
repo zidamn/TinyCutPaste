@@ -75,7 +75,7 @@ struct FinderFocus {
         return value
     }
 
-    fileprivate static func element(_ value: CFTypeRef?) -> AXUIElement? {
+    static func element(_ value: CFTypeRef?) -> AXUIElement? {
         guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeBitCast(value, to: AXUIElement.self)
     }

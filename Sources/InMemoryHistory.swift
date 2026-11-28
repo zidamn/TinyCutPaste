@@ -111,6 +111,18 @@ final class InMemoryHistory {
         onChange?()
     }
 
+    /// Deletes a single entry while keeping History running.
+    @discardableResult
+    func delete(id: UUID) -> Bool {
+        precondition(Thread.isMainThread)
+        let before = entries.count
+        entries.removeAll { $0.id == id }
+        guard entries.count != before else { return false }
+        recomputeBytes()
+        onChange?()
+        return true
+    }
+
     /// Deletes all held entries immediately while keeping History running for new copies.
     func clear() {
         precondition(Thread.isMainThread)
@@ -132,16 +144,10 @@ final class InMemoryHistory {
         return true
     }
 
-    func matching(_ query: String) -> [HistoryEntry] {
+    func activeEntries() -> [HistoryEntry] {
         precondition(Thread.isMainThread)
         pruneExpired()
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return entries }
-        return entries.filter { entry in
-            entry.metadata.searchText.localizedStandardContains(trimmed) ||
-            entry.metadata.title.localizedStandardContains(trimmed) ||
-            (entry.metadata.sourceApplication?.localizedStandardContains(trimmed) ?? false)
-        }
+        return entries
     }
 
     func restore(id: UUID) throws {

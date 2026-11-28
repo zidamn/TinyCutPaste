@@ -243,7 +243,7 @@ enum HistoryTests {
     }
 
     private static func runInMemoryLifecycleTests() throws {
-        try check("InMemoryHistory: capture, accent-insensitive search, restore, clear-keeps-running, 24h TTL & FIFO cap") {
+        try check("InMemoryHistory: capture, single delete, restore, clear-keeps-running, 24h TTL & FIFO cap") {
             let board = makeBoard("mem"); defer { board.releaseGlobally() }
             let suite = "local.TinyCutPaste.memtest.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
@@ -268,8 +268,7 @@ enum HistoryTests {
             }
 
             guard capture("Café résumé"),
-                  history.matching("CAFE").count == 1,
-                  history.matching("missing").isEmpty else { return false }
+                  history.activeEntries().count == 1 else { return false }
 
             // Excluded app ignored
             history.addExcludedApplications(["com.secret.Vault"])
@@ -289,6 +288,16 @@ enum HistoryTests {
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
             guard history.entries.count == 1 else { return false }
 
+            // Single-item delete removes only that entry, updates bytes, and keeps history active
+            guard capture("keep-me") else { return false }
+            let deleteTargetID = history.entries[0].id
+            let bytesBeforeDelete = history.totalBytes
+            guard history.delete(id: deleteTargetID),
+                  !history.delete(id: deleteTargetID),
+                  history.entries.count == 1,
+                  history.entries[0].metadata.title == "Café résumé",
+                  history.totalBytes < bytesBeforeDelete else { return false }
+
             // Clear removes all items but history continues capturing
             history.clear()
             guard history.entries.isEmpty, history.totalBytes == 0 else { return false }
@@ -296,7 +305,7 @@ enum HistoryTests {
 
             // 24h TTL prunes expired entry automatically
             now = now.addingTimeInterval(HistoryLimits.retention + 1)
-            guard history.matching("").isEmpty else { return false }
+            guard history.activeEntries().isEmpty else { return false }
 
             // Entry count cap (FIFO eviction at HistoryLimits.entries = 200)
             for i in 0..<(HistoryLimits.entries + 5) {
@@ -336,12 +345,11 @@ enum HistoryTests {
                 history.poll()
                 guard waitUntil({ history.entries.count == 1 }) else { return false }
                 capturedByteCount = history.totalBytes
-                // byteCount must account for both payload bytes and searchText bytes (~1,000,000 bytes).
-                guard capturedByteCount >= 1_000_000 else { return false }
+                guard capturedByteCount == 500_000 else { return false }
                 history.stop()
                 guard history.entries.isEmpty && history.totalBytes == 0 else { return false }
             }
-            return weakHistory == nil && capturedByteCount >= 1_000_000
+            return weakHistory == nil && capturedByteCount == 500_000
         }
     }
 }
